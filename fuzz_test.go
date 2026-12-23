@@ -2,6 +2,7 @@ package pointcode_test
 
 import (
 	"errors"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -9,24 +10,50 @@ import (
 	"github.com/gomaja/go-pointcode"
 )
 
-func checkFuzzError(t *testing.T, err error) {
+var (
+	ispcSyntax    = regexp.MustCompile(`^[0-9]-[0-9]{1,3}-[0-9]$`)
+	sancSyntax    = regexp.MustCompile(`^[0-9]-[0-9]{1,3}$`)
+	decimalFields = regexp.MustCompile(`^[0-9]+(-[0-9]+)*$`)
+)
+
+// Check the entire grammar before letting ParseUint enforce each field's
+// bit width. A syntax error anywhere takes precedence over overflow.
+func referenceValue(s string, syntax *regexp.Regexp, widths ...int) (uint64, error) {
+	if !syntax.MatchString(s) {
+		return 0, pointcode.ErrSyntax
+	}
+	fields := strings.SplitN(s, "-", len(widths)+1)
+	if len(fields) != len(widths) {
+		return 0, pointcode.ErrSyntax
+	}
+	var value uint64
+	for i, width := range widths {
+		part, err := strconv.ParseUint(fields[i], 10, width)
+		if err != nil {
+			return 0, pointcode.ErrRange
+		}
+		value = value*(1<<width) + part
+	}
+	return value, nil
+}
+
+func checkValue(t *testing.T, input string, got uint64, err error, want uint64, wantErr error) {
 	t.Helper()
-	if !errors.Is(err, pointcode.ErrSyntax) && !errors.Is(err, pointcode.ErrRange) {
-		t.Fatalf("unclassified error: %v", err)
+	if got != want || !errors.Is(err, wantErr) {
+		t.Fatalf("parse %q = %d, %v; want %d, %v", input, got, err, want, wantErr)
 	}
 }
 
 func FuzzParseISPC(f *testing.F) {
-	for _, s := range []string{"2-068-1", "2-68-1", "0-000-0", "7-255-7", "1-000-0", "", "8-256-9", "2-0068-1", "2-٠٦٨-1", "2--1"} {
+	for _, s := range []string{"2-068-1", "2-68-1", "0-000-0", "7-255-7", "1-000-0", "", "8-256-9", "2-256-1", "2-068-8", "8-0-x", "2-0068-1", "2-٠٦٨-1", "2--1"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
+		// Q.708 (03/99) §5.1, Figure 1: NML, K-D, CBA.
+		want, wantErr := referenceValue(s, ispcSyntax, 3, 8, 3)
 		p, err := pointcode.ParseISPC(s)
+		checkValue(t, s, uint64(p), err, want, wantErr)
 		if err != nil {
-			checkFuzzError(t, err)
-			if p != 0 {
-				t.Fatal("error returned nonzero ISPC")
-			}
 			return
 		}
 		if !p.Valid() {
@@ -49,16 +76,15 @@ func FuzzParseISPC(f *testing.F) {
 }
 
 func FuzzParseSANC(f *testing.F) {
-	for _, s := range []string{"2-068", "2-68", "0-000", "7-255", "1-000", "", "8-256", "2-0068", "2-٠٦٨", "2-"} {
+	for _, s := range []string{"2-068", "2-68", "0-000", "7-255", "1-000", "", "8-256", "2-256", "8-x", "2-0068", "2-٠٦٨", "2-"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
+		// Q.708 (03/99) §5.1, Figure 1: NML and K-D form the SANC.
+		want, wantErr := referenceValue(s, sancSyntax, 3, 8)
 		code, err := pointcode.ParseSANC(s)
+		checkValue(t, s, uint64(code), err, want, wantErr)
 		if err != nil {
-			checkFuzzError(t, err)
-			if code != 0 {
-				t.Fatal("error returned nonzero SANC")
-			}
 			return
 		}
 		if !code.Valid() {
@@ -80,35 +106,49 @@ func FuzzParseSANC(f *testing.F) {
 	})
 }
 
+func referenceLayout(s string) (widths []int, bits int, err error) {
+	if !decimalFields.MatchString(s) {
+		return nil, 0, pointcode.ErrSyntax
+	}
+	for field := range strings.SplitSeq(s, "-") {
+		width, err := strconv.ParseUint(field, 10, 8)
+		if err != nil || width == 0 || bits+int(width) > 32 {
+			return nil, 0, pointcode.ErrRange
+		}
+		widths = append(widths, int(width))
+		bits += int(width)
+	}
+	return widths, bits, nil
+}
+
+func checkLayout(t *testing.T, s string) (pointcode.Layout, []int) {
+	t.Helper()
+	widths, bits, wantErr := referenceLayout(s)
+	fields := make([]string, len(widths))
+	for i, width := range widths {
+		fields[i] = strconv.Itoa(width)
+	}
+	want := strings.Join(fields, "-")
+	layout, err := pointcode.ParseLayout(s)
+	if !errors.Is(err, wantErr) || layout.Bits() != bits || layout.String() != want {
+		t.Fatalf("ParseLayout(%q) = %q, %d bits, %v; want %q, %d bits, %v",
+			s, layout.String(), layout.Bits(), err, want, bits, wantErr)
+	}
+	return layout, widths
+}
+
 func FuzzParseLayout(f *testing.F) {
-	for _, s := range []string{"3-8-3", "8-8-8", "7-4-5", "4-3-4-3", "14", "32", "1", "08-008-8", "", "0", "33", "16-17", "8--8", "+8", "８"} {
+	for _, s := range []string{"3-8-3", "8-8-8", "7-4-5", "4-3-4-3", "14", "32", "1", "08-008-8", "", "0", "33", "33-x", "16-17", "8--8", "+8", "８"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
-		layout, err := pointcode.ParseLayout(s)
-		if err != nil {
-			checkFuzzError(t, err)
-			if layout.Bits() != 0 || layout.String() != "" {
-				t.Fatal("error returned nonzero layout")
-			}
+		layout, widths := checkLayout(t, s)
+		if widths == nil {
 			return
-		}
-		// Independently sum decimal widths; a stable round trip alone would
-		// miss a parser that consistently discards or changes a field.
-		bits := 0
-		for _, field := range strings.Split(s, "-") {
-			width, err := strconv.ParseUint(field, 10, 8)
-			if err != nil || width < 1 || width > 32 {
-				t.Fatalf("accepted invalid width %q", field)
-			}
-			bits += int(width)
-		}
-		if bits < 1 || bits > 32 || layout.Bits() != bits {
-			t.Fatalf("invalid bit count %d (want %d)", layout.Bits(), bits)
 		}
 		canonical := layout.String()
 		parsed, err := pointcode.ParseLayout(canonical)
-		if err != nil || parsed.Bits() != bits || parsed.String() != canonical {
+		if err != nil || parsed.Bits() != layout.Bits() || parsed.String() != canonical {
 			t.Fatalf("unstable layout %q: %q, %v", canonical, parsed.String(), err)
 		}
 	})
@@ -122,14 +162,14 @@ func FuzzLayoutParseFormat(f *testing.F) {
 		{"3-8-3", "2-068-1", 4641}, {"8-8-8", "1-2-3", 66051},
 		{"32", "4294967295", 4294967295}, {"1", "1", 1},
 		{"8-8-8", "256-0-0", 16777216}, {"14", "", 16384},
+		{"8-8-8", "256-x-0", 0}, {"32", "4294967296", 0}, {"1-31", "1-2147483647", 1},
 		{"0", "0", 0}, {"8-8-8", "1--3", 0}, {"8-8-8", "1-٢-3", 0},
 	} {
 		f.Add(seed.layout, seed.text, seed.value)
 	}
 	f.Fuzz(func(t *testing.T, specification, input string, value uint32) {
-		layout, err := pointcode.ParseLayout(specification)
-		if err != nil {
-			checkFuzzError(t, err)
+		layout, widths := checkLayout(t, specification)
+		if widths == nil {
 			return
 		}
 		text, err := layout.Format(value)
@@ -147,12 +187,10 @@ func FuzzLayoutParseFormat(f *testing.F) {
 				t.Fatalf("Format/Parse lost %d: %q, %d, %v", value, text, parsed, err)
 			}
 		}
+		want, wantErr := referenceValue(input, decimalFields, widths...)
 		parsed, err := layout.Parse(input)
+		checkValue(t, input, uint64(parsed), err, want, wantErr)
 		if err != nil {
-			checkFuzzError(t, err)
-			if parsed != 0 {
-				t.Fatal("failed parse returned nonzero value")
-			}
 			return
 		}
 		canonical, err := layout.Format(parsed)
@@ -171,15 +209,23 @@ func FuzzLayoutParseFormat(f *testing.F) {
 }
 
 func FuzzParseNetworkIndicator(f *testing.F) {
+	// Q.704 (07/96) §14.2.2 defines the codes. The names are package policy.
+	codes := map[string]uint64{
+		"international": 0, "international-spare": 1,
+		"national": 2, "national-reserved": 3,
+	}
 	for _, s := range []string{"international", "international-spare", "national", "national-reserved", "", "National", "00", "2", "national ", "international-spare\x00", "invalid NetworkIndicator(4)"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
+		want, ok := codes[s]
+		var wantErr error
+		if !ok {
+			wantErr = pointcode.ErrSyntax
+		}
 		ni, err := pointcode.ParseNetworkIndicator(s)
+		checkValue(t, s, uint64(ni), err, want, wantErr)
 		if err != nil {
-			if !errors.Is(err, pointcode.ErrSyntax) || ni != 0 {
-				t.Fatalf("failed parse = %d, %v", ni, err)
-			}
 			return
 		}
 		if !ni.Valid() || ni.String() != s {
